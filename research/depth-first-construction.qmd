@@ -1,0 +1,271 @@
+---
+title: "Depth-First Construction"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    html-math-method: mathjax
+---
+
+Building decision trees in a fixed depth-first order and exploiting their hierarchical structure in the Sub-Trajectory Balance (SubTB) objective.
+
+# Motivation
+
+In the current DT-GFN environment, the agent can choose among expandable nodes. Consequently, the same final decision tree can be constructed through multiple trajectories, corresponding to different orders of node expansion.
+
+This flexibility is compatible with the GFlowNet framework: the backward policy accounts for the different paths leading to the same terminal state. However, it also means that the construction of different subtrees can be interleaved within a trajectory.
+
+We propose two complementary modifications:
+
+- **Depth-first construction:** impose a canonical recursive order on node construction.
+- **Structure-aware Sub-Trajectory Balance:** assign additional importance to sub-trajectories corresponding to meaningful hierarchical components of a decision tree, rather than weighting them exclusively according to their length.
+
+The hypothesis is that aligning sub-trajectories with the structure of the generated object could improve credit assignment, particularly for deeper trees.
+
+# Construction order
+
+## Flexible construction (current approach)
+
+Consider the following final decision tree. Each letter represents a node, rather than a single elementary GFlowNet action.
+
+```{mermaid}
+%%| fig-cap: "A decision tree with two subtrees."
+flowchart TD
+    A((A)) --> B((B))
+    A --> C((C))
+    B --> D((D))
+    B --> E((E))
+    C --> F((F))
+    C --> G((G))
+    classDef root fill:#E9DDFB,stroke:#9361C8,color:#39235A
+    classDef left fill:#DCEAFE,stroke:#5689CD,color:#234A7C
+    classDef right fill:#D5EDDE,stroke:#32966E,color:#19583E
+    class A root
+    class B,D,E left
+    class C,F,G right
+```
+
+With flexible construction, any eligible node can be selected. Assuming each selected node is finalized before another is selected, several construction orders are possible:
+
+```{mermaid}
+%%| fig-cap: "Different construction orders leading to the same tree. Blue and green identify the left and right subtrees."
+flowchart TB
+    subgraph T1[Trajectory 1]
+    direction LR
+    a1[A] --> b1[B] --> c1[C] --> d1[D] --> e1[E] --> f1[F] --> g1[G]
+    end
+    subgraph T2[Trajectory 2]
+    direction LR
+    a2[A] --> c2[C] --> b2[B] --> f2[F] --> d2[D] --> g2[G] --> e2[E]
+    end
+    subgraph T3[Trajectory 3]
+    direction LR
+    a3[A] --> b3[B] --> d3[D] --> c3[C] --> f3[F] --> e3[E] --> g3[G]
+    end
+    classDef root fill:#E9DDFB,stroke:#9361C8,color:#39235A
+    classDef left fill:#DCEAFE,stroke:#5689CD,color:#234A7C
+    classDef right fill:#D5EDDE,stroke:#32966E,color:#19583E
+    class a1,a2,a3 root
+    class b1,d1,e1,b2,d2,e2,b3,d3,e3 left
+    class c1,f1,g1,c2,f2,g2,c3,f3,g3 right
+```
+
+Notice that nodes belonging to the left and right subtrees are interleaved. For instance, in the first trajectory, the segment covering the construction of nodes B, D and E also includes node C, which belongs to the right subtree.
+
+Therefore, the construction of an entire subtree does not necessarily correspond to a contiguous sub-trajectory.
+
+## Depth-first construction (proposed approach)
+
+Instead of allowing the policy to choose any expandable node, we impose a deterministic, left-first depth-first order:
+
+1. Construct or finalize the current node.
+2. If it is a split, recursively construct its entire left subtree.
+3. Recursively construct its entire right subtree.
+4. If it is a leaf, return to the next pending node.
+
+For the same tree, the canonical construction order becomes:
+
+```{mermaid}
+%%| fig-cap: "Depth-first construction makes the actions belonging to each subtree contiguous."
+flowchart LR
+    A[A] --> B
+    subgraph L[Left subtree]
+    direction LR
+    B[B] --> D[D] --> E[E]
+    end
+    E --> C
+    subgraph R[Right subtree]
+    direction LR
+    C[C] --> F[F] --> G[G]
+    end
+    classDef root fill:#E9DDFB,stroke:#9361C8,color:#39235A
+    classDef left fill:#DCEAFE,stroke:#5689CD,color:#234A7C
+    classDef right fill:#D5EDDE,stroke:#32966E,color:#19583E
+    class A root
+    class B,D,E left
+    class C,F,G right
+    style L fill:#EFF6FF,stroke:#5689CD,stroke-dasharray:5 4,color:#234A7C
+    style R fill:#ECFDF5,stroke:#32966E,stroke-dasharray:5 4,color:#19583E
+```
+
+The left subtree (B, D, E) is completed before the right subtree (C, F, G) is started. This property holds recursively at every depth.
+
+::: {.callout-note}
+## What is deterministic?
+
+Only the order in which nodes are visited is fixed. The GFlowNet still learns whether to split or finalize a node, which feature to select, and which threshold or categorical subset to use. The final tree structure is therefore still sampled, not predetermined.
+:::
+
+# Structure-aware Sub-Trajectory Balance
+
+## Standard SubTB
+
+Consider a trajectory
+
+$$
+\tau=(s_0,s_1,\ldots,s_T).
+$$
+
+For a contiguous sub-trajectory $\tau_{i:j}=(s_i,\ldots,s_j)$, SubTB enforces
+
+$$
+F_\theta(s_i)\prod_{t=i}^{j-1}P_F(s_{t+1}\mid s_t)
+=
+F_\theta(s_j)\prod_{t=i}^{j-1}P_B(s_t\mid s_{t+1}).
+$$
+
+The corresponding squared log-residual is
+
+$$
+\mathcal L_{i:j}=\left[
+\log F_\theta(s_i)-\log F_\theta(s_j)
++\sum_{t=i}^{j-1}\log P_F(s_{t+1}\mid s_t)
+-\sum_{t=i}^{j-1}\log P_B(s_t\mid s_{t+1})
+\right]^2.
+$$
+
+At a terminal state, $F(s_T)=R(s_T)$ under the convention that the trajectory includes termination. At the source, $F(s_0)=Z$.
+
+The standard geometrically weighted objective is
+
+$$
+\mathcal L_{\mathrm{SubTB}}(\tau)=
+\frac{\sum_{0\leq i<j\leq T}\lambda^{j-i}\mathcal L_{i:j}}
+{\sum_{0\leq i<j\leq T}\lambda^{j-i}}.
+$$
+
+The weighting is based on the number of elementary transitions in the segment. Alternative weighting schemes are a possible direction for extending SubTB (see [Learning GFlowNets from partial episodes for improved convergence and stability](https://arxiv.org/abs/2209.12782)).
+
+## Meaningful sub-trajectories
+
+With depth-first construction, every subtree corresponds to a contiguous segment of the full trajectory. We can therefore identify balance constraints at several levels of the hierarchy.
+
+```{mermaid}
+%%| fig-cap: "Hierarchical sub-trajectory boundaries. Each node block can contain several elementary actions."
+flowchart TB
+    subgraph Whole[Entire tree — TB]
+    direction LR
+    A[A] --> B
+    subgraph Left[Left subtree — SubTB]
+    direction LR
+    B[B] --> D[D] --> E[E]
+    end
+    E --> C
+    subgraph Right[Right subtree — SubTB]
+    direction LR
+    C[C] --> F[F] --> G[G]
+    end
+    end
+    classDef root fill:#E9DDFB,stroke:#9361C8,color:#39235A
+    classDef left fill:#DCEAFE,stroke:#5689CD,color:#234A7C
+    classDef right fill:#D5EDDE,stroke:#32966E,color:#19583E
+    class A root
+    class B,D,E left
+    class C,F,G right
+    style Whole fill:transparent,stroke:#9361C8,stroke-width:2px
+    style Left fill:#EFF6FF,stroke:#5689CD,stroke-dasharray:5 4,color:#234A7C
+    style Right fill:#ECFDF5,stroke:#32966E,stroke-dasharray:5 4,color:#19583E
+```
+
+| Sub-trajectory | Interpretation |
+|---|---|
+| Individual transition | An elementary decision, such as selecting a feature |
+| Complete node | All actions required to construct or finalize a node |
+| Complete subtree | Construction of a local hierarchical decision rule |
+| Entire tree | Global trajectory balance constraint |
+
+Importantly, a subtree segment consists of transitions between **global partial-tree states**. Its endpoint flow is not a separate reward for that subtree.
+
+## Example: numerical versus categorical splits
+
+Different types of nodes can require different numbers of elementary actions.
+
+```{mermaid}
+%%| fig-cap: "Illustrative node construction sequences with different lengths. Both segments represent one completed split."
+flowchart TB
+    subgraph N[Numerical node]
+    direction LR
+    n0[Select feature] --> n1[Select threshold]
+    end
+    subgraph C[Categorical node]
+    direction LR
+    c0[Select feature] --> c1[Select category 1] --> c2[Select category 2] --> c3[STOP subset]
+    end
+    classDef numeric fill:#DCEAFE,stroke:#5689CD,color:#234A7C
+    classDef cat fill:#D5EDDE,stroke:#32966E,color:#19583E
+    class n0,n1 numeric
+    class c0,c1,c2,c3 cat
+```
+
+Although the categorical node requires more actions in this example, both segments have the same semantic role: they construct one split. A structure-aware objective could assign comparable importance to both segments independently of their lengths.
+
+The exact actions depend on the environment implementation; the illustration omits any additional activation or finalization transitions.
+
+## Proposed weighting scheme
+
+**Standard SubTB** uses every contiguous sub-trajectory
+$\tau_{i:j}=(s_i,\dots,s_j)$ and weights it only by its length, through the
+factor $\lambda^{j-i}$. Two segments of the same length get the same weight,
+whether or not they correspond to anything meaningful in the tree.
+
+**Proposal:** keep all these sub-trajectories, and add extra weight to the
+ones that match the structure of the tree:
+
+- the construction of one complete node,
+- the construction of one complete left or right subtree,
+- the entire tree.
+
+Under the depth-first order, each of these is a contiguous segment of the
+trajectory (see above), so it is a valid sub-trajectory and its boundaries are
+known exactly.
+
+A possible combined objective is
+
+$$
+\boxed{\mathcal L_{\mathrm{struct}}=
+\alpha\mathcal L_{\mathrm{node}}+
+\beta\mathcal L_{\mathrm{subtree}}+
+\gamma\mathcal L_{\mathrm{TB}}+
+\delta\mathcal L_{\mathrm{SubTB}}}
+$$
+
+where the coefficients are nonnegative and $\delta>0$ initially, with $\lambda>0$ in the standard SubTB component.
+
+The additional structural terms increase the relative importance of meaningful intervals while retaining the standard balance constraints. The coefficients are hyperparameters to investigate, not established optimal values.
+
+::: {.callout-important}
+## The terminal reward remains unchanged
+
+The reward is still the Bayesian posterior score of the final decision tree,
+
+$$R(T)\propto p(\mathcal D\mid T)p(T).$$
+
+No separate reward needs to be defined for each node or subtree. Intermediate state flows are learned by the model. At exact balance, provided all valid terminal objects remain reachable and the standard GFlowNet assumptions hold, the target terminal distribution remains proportional to the reward.
+:::
+
+## Why could this improve credit assignment?
+
+For a trajectory of 100 elementary actions, TB provides a single global balance residual. Standard SubTB also provides constraints on shorter segments, but those segments may cross boundaries between different parts of the tree.
+
+Structure-aware SubTB gives additional emphasis to segments that construct entire decision rules. It could help propagate training information through the hierarchy, particularly when numerical and categorical nodes have different construction lengths.
