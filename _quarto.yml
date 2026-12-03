@@ -62,6 +62,8 @@ website:
             href: research/local-search.qmd
           - text: "Scaling"
             href: research/scaling.qmd
+          - text: "Depth-First Construction"
+            href: research/depth-first-construction.qmd
 
 format:
   html:
